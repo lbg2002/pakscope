@@ -12,6 +12,10 @@ pub enum ThemeMode {
     Dark,
 }
 
+pub(crate) fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -19,6 +23,8 @@ pub struct Settings {
     pub custom_appimage_dirs: Vec<String>,
     pub scan_downloads_appimage: bool,
     pub include_cli_packages: bool,
+    #[serde(default = "default_true")]
+    pub incremental_cache: bool,
     pub sidebar_width: i32,
 }
 
@@ -29,6 +35,7 @@ impl Default for Settings {
             custom_appimage_dirs: Vec::new(),
             scan_downloads_appimage: true,
             include_cli_packages: false,
+            incremental_cache: true,
             sidebar_width: 224,
         }
     }
@@ -90,7 +97,11 @@ impl Settings {
         }
         let blocked = ["/proc", "/sys", "/dev", "/etc", "/boot", "/run"];
         let text = canon.to_string_lossy().to_string();
-        if blocked.iter().any(|b| text == *b || text.starts_with(&format!("{b}/"))) || text == "/" {
+        if blocked
+            .iter()
+            .any(|b| text == *b || text.starts_with(&format!("{b}/")))
+            || text == "/"
+        {
             return Err("禁止将系统核心目录或根目录设为 AppImage 扫描目录".into());
         }
         if !self.custom_appimage_dirs.contains(&text) {
@@ -122,6 +133,12 @@ mod tests {
         assert_eq!(parsed.theme, ThemeMode::Dark);
         assert!(parsed.scan_downloads_appimage);
         assert!(!parsed.include_cli_packages);
+        assert!(parsed.incremental_cache);
+        assert!(
+            !serde_json::from_str::<Settings>(r#"{"incremental_cache":false}"#)
+                .unwrap()
+                .incremental_cache
+        );
         assert_eq!(parsed.sidebar_width, 224);
     }
 

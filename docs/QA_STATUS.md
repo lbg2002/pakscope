@@ -1,7 +1,6 @@
-# PakScope v0.2 · QA gates (2026-10-21)
+# PakScope v0.3.1 · QA gates
 
-- Unit tests cover identifier rejection, command plans, APT purge/remove, Flatpak user/system scope and AppImage guards.
-- CI executes scanner tests, Rust compiler checks, GTK startup smoke test under Xvfb and DEB packaging.
-- Safety: no shell, source validation, APT simulation + second plan check, explicit user approval.
-- CI deliberately does not exercise real destructive package removal. GNOME/Polkit workflows require manual verification.
-- QA status depends on the GitHub Actions results associated with this branch; this file does not imply a passing build.
+- Unit tests cover multi-source discovery, persisted incremental cache & stat fingerprints, targeted source/directory scans, JSON/CSV/TSV exports, all-source file listing, identifier rejection, APT simulation & critical-package lock, option-verified execution, sandbox cleanup guards, settings defaults, history formatting, and SHA-256 release verification.
+- Compiler and test checks: `cargo test --all-targets` and `cargo check --all-targets` with zero compiler warnings.
+- Safety: no shell execution, strict source validation, APT simulation + second plan/option check before Polkit elevation, explicit user opt-in for sandbox/user-data removal.
+- Automated tests deliberately do not execute destructive package removals; Polkit elevation and desktop UI workflows require manual verification.

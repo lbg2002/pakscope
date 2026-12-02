@@ -1,44 +1,277 @@
-/* PakScope 0.2: dense native ink-and-jade layout. */
+/* PakScope 0.3.1: dense native ink-and-jade layout with high-contrast light & dark themes. */
 .sidebar {
-    background: alpha(@accent_bg_color, .035);
-    border-right: 1px solid alpha(@window_fg_color, .055);
-    padding: 19px 9px 12px 9px;
+    background: alpha(@accent_bg_color, .04);
+    border-right: 1px solid alpha(@window_fg_color, .08);
+    padding: 16px 9px 12px 9px;
 }
 .brand-name { font-size: 15px; font-weight: 850; letter-spacing: 1px; }
-.muted { color: alpha(@window_fg_color, .55); font-size: 11px; }
-.sidebar-button { background: transparent; border: none; box-shadow: none; border-radius: 11px; padding: 10px 11px; }
-.sidebar-button:hover { background: alpha(@accent_bg_color, .10); }
-.sidebar-button.active { background: alpha(@accent_bg_color, .17); color: @accent_color; }
-.sidebar-button-label { font-size: 13px; font-weight: 650; }
-.main-column { padding: 15px 17px 10px; }
-.list-heading { font-size: 20px; font-weight: 790; }
-.count-label { font-size: 12px; color: alpha(@window_fg_color, .55); }
-.stats-line { font-size: 12px; color: alpha(@window_fg_color, .62); }
-.search-control, .source-filter, .sort-filter { min-height: 38px; border-radius: 12px; }
-.inventory-list { background: @card_bg_color; border-radius: 17px; border: 1px solid alpha(@window_fg_color, .075); }
-.app-row { background: transparent; border-radius: 0; border-bottom: 1px solid alpha(@window_fg_color, .055); }
-.app-row:hover { background: alpha(@accent_bg_color, .075); }
-.app-row:selected { background: alpha(@accent_bg_color, .15); }
-.app-row:focus-visible { outline: 2px solid @accent_color; outline-offset: -2px; }
-.app-icon { border-radius: 12px; background: alpha(@accent_bg_color, .095); padding: 8px; }
-.app-name { font-size: 14px; font-weight: 750; }
-.app-caption { font-size: 11px; color: alpha(@window_fg_color, .54); }
-.source-chip { font-size: 10px; font-weight: 750; border-radius: 99px; padding: 5px 9px; }
-.source-apt { background: alpha(@accent_bg_color, .14); color: @accent_color; }
-.source-flatpak { background: alpha(@green_3, .14); color: @green_5; }
-.source-snap { background: alpha(@purple_3, .14); color: @purple_5; }
-.source-appimage { background: alpha(@orange_3, .14); color: @orange_5; }
-.source-manual { background: alpha(@window_fg_color, .10); color: @window_fg_color; }
-.empty-message { color: alpha(@window_fg_color, .55); }
-.detail-panel { background: @card_bg_color; border-left: 1px solid alpha(@window_fg_color, .07); }
-.detail-header { padding: 12px 15px; border-bottom: 1px solid alpha(@window_fg_color, .065); }
-.panel-title { font-size: 15px; font-weight: 760; }
-.detail-body { padding: 15px 14px; }
-.detail-name { font-weight: 780; font-size: 17px; }
-.information-row { padding: 6px 0; border-bottom: 1px solid alpha(@window_fg_color, .055); }
-.info-label { font-size: 11px; color: alpha(@window_fg_color, .62); }
-.info-value { font-size: 12px; }
+.muted { color: alpha(@window_fg_color, .72); font-size: 11.5px; }
+.sidebar-section-title {
+    font-size: 11px;
+    font-weight: 700;
+    color: alpha(@window_fg_color, .66);
+    padding: 6px 10px 2px;
+}
+.sidebar-button { background: transparent; border: none; box-shadow: none; border-radius: 11px; padding: 8px 11px; }
+.sidebar-button:hover { background: alpha(@accent_bg_color, .11); }
+.sidebar-button.active { background: alpha(@accent_bg_color, .18); color: @accent_color; }
+.sidebar-button-label { font-size: 13px; font-weight: 600; }
+.sidebar-badge {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 99px;
+    background: alpha(@window_fg_color, .09);
+    color: alpha(@window_fg_color, .78);
+}
 
-.command-preview { background: alpha(@accent_bg_color, .065); padding: 13px 15px; border-radius: 11px; border-left: 3px solid #658d83; font-family: monospace; font-size: 12px; }
+.main-column { padding: 14px 16px 10px; }
+.list-heading { font-size: 20px; font-weight: 790; }
+.count-label { font-size: 12px; color: alpha(@window_fg_color, .72); }
+.stats-line { font-size: 12px; color: alpha(@window_fg_color, .74); }
+.scan-badge {
+    font-size: 11px;
+    font-weight: 650;
+    padding: 4px 10px;
+    border-radius: 99px;
+    background: alpha(#4d756b, .14);
+    color: #35584f;
+}
+
+.search-control, .source-filter, .sort-filter { min-height: 36px; border-radius: 12px; }
+.inventory-list {
+    background: @card_bg_color;
+    border-radius: 16px;
+    border: 1px solid alpha(@window_fg_color, .09);
+}
+.inventory-list > row {
+    padding: 0;
+    border-bottom: 1px solid alpha(@window_fg_color, .06);
+}
+.inventory-list > row:hover { background: alpha(@accent_bg_color, .08); }
+.inventory-list > row:selected { background: alpha(@accent_bg_color, .17); }
+.app-row-box { padding: 9px 13px; }
+.app-icon { border-radius: 11px; background: alpha(@accent_bg_color, .10); padding: 7px; }
+.app-name { font-size: 13.5px; font-weight: 740; }
+.app-caption { font-size: 11.5px; color: alpha(@window_fg_color, .70); }
+
+.source-chip { font-size: 10.5px; font-weight: 750; border-radius: 99px; padding: 4px 9px; }
+.source-apt { background: alpha(@accent_bg_color, .15); color: @accent_color; }
+.source-flatpak { background: alpha(@green_3, .16); color: @green_5; }
+.source-snap { background: alpha(@purple_3, .16); color: @purple_5; }
+.source-appimage { background: alpha(@orange_3, .16); color: @orange_5; }
+.source-manual { background: alpha(@window_fg_color, .10); color: @window_fg_color; }
+
+.flag-chip { font-size: 10.5px; font-weight: 700; border-radius: 99px; padding: 3px 8px; }
+.chip-cli { background: alpha(@window_fg_color, .10); color: alpha(@window_fg_color, .82); }
+.chip-protected { background: alpha(#c06c28, .16); color: #9c4b0e; }
+.chip-duplicate { background: alpha(@blue_3, .16); color: @blue_5; }
+.chip-broken { background: alpha(@destructive_color, .15); color: @destructive_color; }
+.chip-scope { background: alpha(#4d756b, .15); color: #35584f; }
+
+.empty-message { color: alpha(@window_fg_color, .72); font-size: 13px; }
+
+.detail-panel { background: @card_bg_color; border-left: 1px solid alpha(@window_fg_color, .08); }
+.detail-header { padding: 12px 15px; border-bottom: 1px solid alpha(@window_fg_color, .07); }
+.panel-title { font-size: 15px; font-weight: 760; }
+.detail-body { padding: 14px 14px 18px; }
+.detail-name { font-weight: 780; font-size: 17px; }
+.information-row { padding: 6px 0; border-bottom: 1px solid alpha(@window_fg_color, .06); }
+.info-label { font-size: 11.5px; color: alpha(@window_fg_color, .72); }
+.info-value { font-size: 12.5px; }
+
+.banner-box {
+    border-radius: 12px;
+    padding: 10px 12px;
+    font-size: 12px;
+}
+.banner-warning {
+    background: alpha(#d9822b, .14);
+    border: 1px solid alpha(#d9822b, .38);
+    color: #8f4807;
+}
+.banner-danger {
+    background: alpha(@destructive_color, .12);
+    border: 1px solid alpha(@destructive_color, .38);
+    color: @destructive_color;
+}
+.banner-info {
+    background: alpha(@accent_bg_color, .10);
+    border: 1px solid alpha(@accent_bg_color, .28);
+}
+
+.userdata-card, .history-card, .settings-card {
+    background: alpha(@window_fg_color, .035);
+    border: 1px solid alpha(@window_fg_color, .09);
+    border-radius: 12px;
+    padding: 10px 12px;
+}
+
+.command-preview {
+    background: alpha(@accent_bg_color, .07);
+    padding: 12px 14px;
+    border-radius: 11px;
+    border-left: 3px solid #658d83;
+    font-family: monospace;
+    font-size: 12px;
+}
 .destructive-action { color: @destructive_color; }
 .destructive-action:hover { background: alpha(@destructive_color, .09); }
+
+.popover-menu { padding: 6px; }
+.popover-item {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    border-radius: 8px;
+    padding: 7px 11px;
+    font-size: 12.5px;
+}
+.popover-item:hover { background: alpha(@accent_bg_color, .12); }
+
+/* ============================================================================
+ * High-contrast dark theme overrides (.pakscope-dark)
+ * ============================================================================ */
+.pakscope-dark .sidebar {
+    background: #1f242c;
+    border-right: 1px solid rgba(255, 255, 255, .10);
+}
+.pakscope-dark .brand-name,
+.pakscope-dark .list-heading,
+.pakscope-dark .panel-title,
+.pakscope-dark .app-name,
+.pakscope-dark .detail-name,
+.pakscope-dark .info-value,
+.pakscope-dark .sidebar-button-label,
+.pakscope-dark .popover-item {
+    color: #f2f5f9;
+}
+.pakscope-dark .muted,
+.pakscope-dark .app-caption,
+.pakscope-dark .count-label,
+.pakscope-dark .stats-line,
+.pakscope-dark .info-label,
+.pakscope-dark .sidebar-section-title,
+.pakscope-dark .empty-message {
+    color: #c2cedc;
+}
+.pakscope-dark .sidebar-button:hover {
+    background: rgba(111, 199, 179, .14);
+}
+.pakscope-dark .sidebar-button.active {
+    background: rgba(111, 199, 179, .24);
+    color: #a8efe0;
+}
+.pakscope-dark .sidebar-button.active .sidebar-button-label {
+    color: #a8efe0;
+}
+.pakscope-dark .sidebar-badge {
+    background: rgba(255, 255, 255, .14);
+    color: #eef3f8;
+}
+
+.pakscope-dark .inventory-list,
+.pakscope-dark .detail-panel {
+    background: #252a33;
+    border-color: rgba(255, 255, 255, .11);
+}
+.pakscope-dark .detail-header,
+.pakscope-dark .information-row,
+.pakscope-dark .inventory-list > row {
+    border-color: rgba(255, 255, 255, .09);
+}
+.pakscope-dark .inventory-list > row:hover {
+    background: rgba(111, 199, 179, .11);
+}
+.pakscope-dark .inventory-list > row:selected {
+    background: rgba(111, 199, 179, .24);
+}
+.pakscope-dark .app-icon {
+    background: rgba(255, 255, 255, .09);
+}
+
+.pakscope-dark .userdata-card,
+.pakscope-dark .history-card,
+.pakscope-dark .settings-card {
+    background: #2c323d;
+    border-color: rgba(255, 255, 255, .12);
+}
+
+.pakscope-dark .command-preview {
+    background: #1b2028;
+    color: #ecf2f9;
+    border-left: 3px solid #6fc7b3;
+}
+.pakscope-dark textview,
+.pakscope-dark textview text {
+    background: #1b2028;
+    color: #ecf2f9;
+}
+
+.pakscope-dark .scan-badge {
+    background: rgba(111, 199, 179, .20);
+    color: #a5ece0;
+}
+.pakscope-dark .source-apt {
+    background: rgba(102, 168, 255, .20);
+    color: #9ed0ff;
+}
+.pakscope-dark .source-flatpak {
+    background: rgba(88, 214, 141, .20);
+    color: #92f2b8;
+}
+.pakscope-dark .source-snap {
+    background: rgba(196, 144, 255, .20);
+    color: #e3c8ff;
+}
+.pakscope-dark .source-appimage {
+    background: rgba(255, 178, 102, .20);
+    color: #ffcf99;
+}
+.pakscope-dark .source-manual {
+    background: rgba(226, 232, 240, .16);
+    color: #edf2f7;
+}
+
+.pakscope-dark .chip-cli {
+    background: rgba(226, 232, 240, .16);
+    color: #e2e8f0;
+}
+.pakscope-dark .chip-protected {
+    background: rgba(255, 184, 77, .22);
+    color: #ffd591;
+}
+.pakscope-dark .chip-duplicate {
+    background: rgba(102, 168, 255, .22);
+    color: #a3d2ff;
+}
+.pakscope-dark .chip-broken {
+    background: rgba(255, 118, 118, .22);
+    color: #ffb0b0;
+}
+.pakscope-dark .chip-scope {
+    background: rgba(111, 199, 179, .20);
+    color: #a5ece0;
+}
+
+.pakscope-dark .banner-warning {
+    background: rgba(255, 179, 71, .18);
+    border-color: rgba(255, 193, 102, .45);
+    color: #ffe3ab;
+}
+.pakscope-dark .banner-danger {
+    background: rgba(255, 107, 107, .18);
+    border-color: rgba(255, 135, 135, .45);
+    color: #ffc2c2;
+}
+.pakscope-dark .banner-info {
+    background: rgba(102, 168, 255, .16);
+    border-color: rgba(130, 185, 255, .38);
+    color: #d1e7ff;
+}
+.pakscope-dark .destructive-action {
+    color: #ff9c9c;
+}
+.pakscope-dark .destructive-action:hover {
+    background: rgba(255, 118, 118, .16);
+}

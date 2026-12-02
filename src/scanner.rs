@@ -1,5 +1,12 @@
 //! Multi-source unprivileged Linux application & package inventory.
-use crate::settings::Settings;
+use crate::settings::{default_true, Settings};
+use std::os::unix::fs::PermissionsExt;
+
+mod inventory;
+pub use inventory::{
+    cache_path, clear_scan_cache, scan_directory_targeted, scan_full_and_cache, scan_incremental,
+    scan_source_targeted, ScanMode, ScanReport, CACHE_SCHEMA_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -117,17 +124,32 @@ impl AppEntry {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScanOptions {
     pub include_cli: bool,
     pub scan_downloads_appimage: bool,
     pub custom_appimage_dirs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub use_cache: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            include_cli: false,
+            scan_downloads_appimage: false,
+            custom_appimage_dirs: Vec::new(),
+            use_cache: true,
+        }
+    }
 }
 
 impl ScanOptions {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
             include_cli: s.include_cli_packages,
+            use_cache: s.incremental_cache,
             scan_downloads_appimage: s.scan_downloads_appimage,
             custom_appimage_dirs: s.custom_appimage_dirs.clone(),
         }
@@ -260,7 +282,10 @@ fn extract_command_token(exec: &str) -> Option<String> {
     let mut idx = 0;
     while idx < tokens.len() {
         let t = &tokens[idx];
-        let base = Path::new(t).file_name().and_then(|s| s.to_str()).unwrap_or(t);
+        let base = Path::new(t)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(t);
         if base == "env" {
             idx += 1;
             continue;
@@ -291,8 +316,14 @@ fn executable_from_desktop(exec: &str, try_exec: &str) -> (String, bool) {
     let Some(cmd) = candidate_str else {
         return (String::new(), false);
     };
-    let base = Path::new(&cmd).file_name().and_then(|s| s.to_str()).unwrap_or(&cmd);
-    if matches!(base, "sh" | "bash" | "dash" | "python" | "python3" | "gio" | "xdg-open") {
+    let base = Path::new(&cmd)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&cmd);
+    if matches!(
+        base,
+        "sh" | "bash" | "dash" | "python" | "python3" | "gio" | "xdg-open"
+    ) {
         return (String::new(), false);
     }
     let p = Path::new(&cmd);
@@ -351,7 +382,12 @@ fn detect_snap_from_exec(meta: &DesktopMeta) -> Option<String> {
         if Path::new(t).file_name().and_then(|s| s.to_str()) == Some("snap")
             && tokens.get(i + 1).map(String::as_str) == Some("run")
         {
-            if let Some(target) = tokens.get(i + 2..).into_iter().flatten().find(|a| !a.starts_with('-')) {
+            if let Some(target) = tokens
+                .get(i + 2..)
+                .into_iter()
+                .flatten()
+                .find(|a| !a.starts_with('-'))
+            {
                 let pkg = target.split('.').next().unwrap_or(target);
                 if !pkg.is_empty() {
                     return Some(pkg.to_string());
@@ -396,36 +432,54 @@ struct DpkgIndex {
 fn insert_usr_merged_alias(map: &mut HashMap<String, String>, path: &str, pkg: &str) {
     map.insert(path.to_string(), pkg.to_string());
     if let Some(rest) = path.strip_prefix("/bin/") {
-        map.entry(format!("/usr/bin/{rest}")).or_insert_with(|| pkg.to_string());
+        map.entry(format!("/usr/bin/{rest}"))
+            .or_insert_with(|| pkg.to_string());
     } else if let Some(rest) = path.strip_prefix("/usr/bin/") {
-        map.entry(format!("/bin/{rest}")).or_insert_with(|| pkg.to_string());
+        map.entry(format!("/bin/{rest}"))
+            .or_insert_with(|| pkg.to_string());
     }
 }
 
-fn dpkg_index() -> DpkgIndex {
+fn dpkg_index(extra_paths: &HashSet<String>) -> DpkgIndex {
     let mut desktop_owners = HashMap::new();
     let mut binary_owners = HashMap::new();
     let Ok(dir) = fs::read_dir("/var/lib/dpkg/info") else {
-        return DpkgIndex { desktop_owners, binary_owners };
+        return DpkgIndex {
+            desktop_owners,
+            binary_owners,
+        };
     };
     for entry in dir.flatten() {
         let p = entry.path();
-        let Some(filename) = p.file_name().and_then(|s| s.to_str()) else { continue };
-        let Some(package) = filename.strip_suffix(".list") else { continue };
-        let Ok(content) = fs::read_to_string(&p) else { continue };
+        let Some(filename) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(package) = filename.strip_suffix(".list") else {
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(&p) else {
+            continue;
+        };
         for line in content.lines() {
             if line.ends_with(".desktop") && line.contains("/applications/") {
                 desktop_owners.insert(line.to_string(), package.to_string());
-            } else if line.starts_with("/usr/bin/")
+            } else if extra_paths.contains(line)
+                || line.starts_with("/usr/bin/")
                 || line.starts_with("/usr/games/")
+                || line.starts_with("/usr/sbin/")
+                || line.starts_with("/sbin/")
                 || line.starts_with("/bin/")
+                || line.starts_with("/usr/local/bin/")
                 || line.starts_with("/opt/")
             {
                 insert_usr_merged_alias(&mut binary_owners, line, package);
             }
         }
     }
-    DpkgIndex { desktop_owners, binary_owners }
+    DpkgIndex {
+        desktop_owners,
+        binary_owners,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -433,6 +487,9 @@ struct DpkgMeta {
     version: String,
     size_kib: Option<u64>,
     essential: bool,
+    protected: bool,
+    package: String,
+    architecture: String,
     section: String,
     summary: String,
 }
@@ -442,7 +499,7 @@ fn dpkg_metadata() -> HashMap<String, DpkgMeta> {
     let Ok(out) = Command::new("dpkg-query")
         .args([
             "-W",
-            "-f=${db:Status-Abbrev}\t${binary:Package}\t${Version}\t${Installed-Size}\t${Essential}\t${Section}\t${binary:Summary}\n",
+            "-f=${db:Status-Abbrev}\t${binary:Package}\t${Version}\t${Installed-Size}\t${Essential}\t${Protected}\t${Package}\t${Architecture}\t${Section}\t${binary:Summary}\n",
         ])
         .output()
     else {
@@ -452,57 +509,40 @@ fn dpkg_metadata() -> HashMap<String, DpkgMeta> {
         return info;
     }
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 7 || !cols[0].starts_with("ii") {
+        let cols: Vec<&str> = line.splitn(10, '\t').collect();
+        if cols.len() < 10 || cols[0].as_bytes().get(1) != Some(&b'i') {
             continue;
         }
         let meta = DpkgMeta {
             version: cols[2].to_string(),
             size_kib: cols[3].parse::<u64>().ok(),
             essential: cols[4].eq_ignore_ascii_case("yes"),
-            section: cols[5].to_string(),
-            summary: cols[6].to_string(),
+            protected: cols[5].eq_ignore_ascii_case("yes"),
+            package: cols[6].to_string(),
+            architecture: cols[7].to_string(),
+            section: cols[8].to_string(),
+            summary: cols[9].to_string(),
         };
-        info.insert(cols[1].to_string(), meta.clone());
-        if let Some(name) = cols[1].split(':').next() {
-            info.entry(name.to_string()).or_insert(meta);
-        }
+        info.insert(cols[1].to_string(), meta);
     }
     info
 }
 
-/// Read `/var/lib/apt/extended_states` to determine packages auto-installed as dependencies.
-fn apt_auto_packages() -> HashSet<String> {
-    let mut auto_pkgs = HashSet::new();
-    let Ok(content) = fs::read_to_string("/var/lib/apt/extended_states") else {
-        return auto_pkgs;
-    };
-    let mut cur_pkg = String::new();
-    let mut cur_arch = String::new();
-    let mut is_auto = false;
-    for line in content.lines().chain(std::iter::once("")) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if is_auto && !cur_pkg.is_empty() {
-                auto_pkgs.insert(cur_pkg.clone());
-                if !cur_arch.is_empty() {
-                    auto_pkgs.insert(format!("{cur_pkg}:{cur_arch}"));
-                }
-            }
-            cur_pkg.clear();
-            cur_arch.clear();
-            is_auto = false;
-            continue;
+impl DpkgMeta {
+    fn protection(&self, id: &str) -> (bool, Option<String>) {
+        if self.protected && !self.essential {
+            return (true, Some("dpkg Protected 系统保护包".into()));
         }
-        if let Some(rest) = trimmed.strip_prefix("Package:") {
-            cur_pkg = rest.trim().to_string();
-        } else if let Some(rest) = trimmed.strip_prefix("Architecture:") {
-            cur_arch = rest.trim().to_string();
-        } else if let Some(rest) = trimmed.strip_prefix("Auto-Installed:") {
-            is_auto = rest.trim() == "1";
-        }
+        protection_status(id, self.essential)
     }
-    auto_pkgs
+}
+
+pub(crate) fn apt_package_protections() -> HashSet<String> {
+    dpkg_metadata()
+        .into_iter()
+        .filter(|(id, meta)| meta.protection(id).0)
+        .flat_map(|(id, meta)| [id, format!("{}:{}", meta.package, meta.architecture)])
+        .collect()
 }
 
 pub fn protection_status(pkg_id: &str, essential_flag: bool) -> (bool, Option<String>) {
@@ -549,19 +589,18 @@ pub fn protection_status(pkg_id: &str, essential_flag: bool) -> (bool, Option<St
     (false, None)
 }
 
-fn dir_size_kib_bounded(root: &Path, limit: &mut usize) -> u64 {
+fn dir_size_bytes_bounded(root: &Path, limit: &mut usize) -> u64 {
     if *limit == 0 || !root.exists() {
         return 0;
     }
-    let Ok(entries) = fs::read_dir(root) else {
+    let Ok(mut entries) = fs::read_dir(root) else {
         return 0;
     };
     let mut bytes = 0u64;
-    for entry in entries.flatten() {
-        if *limit == 0 {
-            break;
-        }
+    while *limit != 0 {
+        let Some(entry) = entries.next() else { break };
         *limit -= 1;
+        let Ok(entry) = entry else { continue };
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() {
             continue;
@@ -569,13 +608,16 @@ fn dir_size_kib_bounded(root: &Path, limit: &mut usize) -> u64 {
         if ft.is_file() {
             bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
         } else if ft.is_dir() {
-            bytes += dir_size_kib_bounded(&entry.path(), limit) * 1024;
+            bytes += dir_size_bytes_bounded(&entry.path(), limit);
         }
     }
-    bytes / 1024
+    bytes
 }
 
 fn discover_user_data(source: Source, id: &str) -> Vec<UserDataPath> {
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') {
+        return Vec::new();
+    }
     let Some(h) = home() else {
         return Vec::new();
     };
@@ -584,8 +626,8 @@ fn discover_user_data(source: Source, id: &str) -> Vec<UserDataPath> {
         Source::Flatpak => {
             let p = h.join(".var/app").join(id);
             if p.is_dir() && !p.is_symlink() {
-                let mut budget = 1500;
-                let kib = dir_size_kib_bounded(&p, &mut budget);
+                let mut budget = 256;
+                let kib = dir_size_bytes_bounded(&p, &mut budget) / 1024;
                 found.push(UserDataPath {
                     label: "Flatpak 沙盒用户数据".into(),
                     path: p.display().to_string(),
@@ -597,8 +639,8 @@ fn discover_user_data(source: Source, id: &str) -> Vec<UserDataPath> {
         Source::Snap => {
             let p = h.join("snap").join(id);
             if p.is_dir() && !p.is_symlink() {
-                let mut budget = 1500;
-                let kib = dir_size_kib_bounded(&p, &mut budget);
+                let mut budget = 256;
+                let kib = dir_size_bytes_bounded(&p, &mut budget) / 1024;
                 found.push(UserDataPath {
                     label: "Snap 用户数据目录".into(),
                     path: p.display().to_string(),
@@ -622,8 +664,8 @@ fn discover_user_data(source: Source, id: &str) -> Vec<UserDataPath> {
                 ] {
                     let candidate = h.join(sub).join(clean);
                     if candidate.is_dir() && !candidate.is_symlink() {
-                        let mut budget = 800;
-                        let kib = dir_size_kib_bounded(&candidate, &mut budget);
+                        let mut budget = 256;
+                        let kib = dir_size_bytes_bounded(&candidate, &mut budget) / 1024;
                         found.push(UserDataPath {
                             label: label_name.into(),
                             path: candidate.display().to_string(),
@@ -686,7 +728,10 @@ pub fn is_verified_appimage(path: &Path) -> bool {
 
 fn extract_version_from_filename(stem: &str) -> Option<String> {
     for part in stem.split(['-', '_', ' ']) {
-        let trimmed = part.strip_prefix('v').or_else(|| part.strip_prefix('V')).unwrap_or(part);
+        let trimmed = part
+            .strip_prefix('v')
+            .or_else(|| part.strip_prefix('V'))
+            .unwrap_or(part);
         if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
             && trimmed.contains('.')
             && trimmed
@@ -721,27 +766,175 @@ fn resolve_apt_owner<'a>(
     None
 }
 
-fn scan_desktop_and_apt(
-    opts: &ScanOptions,
-    appimage_launchers: &mut HashMap<PathBuf, PairedLauncher>,
-) -> Vec<AppEntry> {
-    let index = dpkg_index();
-    let dpkg_meta = dpkg_metadata();
-    let mut apps = Vec::new();
-    let mut seen_apt_pkgs = HashSet::new();
-
+fn desktop_dirs() -> Vec<(PathBuf, InstallScope)> {
     let mut dirs = vec![
-        (PathBuf::from("/usr/share/applications"), InstallScope::System),
-        (PathBuf::from("/usr/local/share/applications"), InstallScope::System),
+        (
+            PathBuf::from("/usr/share/applications"),
+            InstallScope::System,
+        ),
+        (
+            PathBuf::from("/usr/local/share/applications"),
+            InstallScope::System,
+        ),
     ];
     if let Some(root) = home() {
         dirs.push((root.join(".local/share/applications"), InstallScope::User));
     }
+    dirs
+}
 
-    for (dir, default_scope) in dirs {
+fn local_bin_dirs() -> Vec<(PathBuf, InstallScope)> {
+    let mut dirs = vec![(PathBuf::from("/usr/local/bin"), InstallScope::System)];
+    if let Some(h) = home() {
+        dirs.push((h.join(".local/bin"), InstallScope::User));
+    }
+    dirs
+}
+
+fn is_appimage_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"))
+}
+
+fn is_managed_wrapper(path: &Path) -> bool {
+    path.starts_with("/snap")
+        || path.starts_with("/var/lib/snapd/snap")
+        || path.starts_with("/var/lib/flatpak/exports")
+        || home().is_some_and(|h| path.starts_with(h.join(".local/share/flatpak/exports")))
+        || matches!(path.to_str(), Some("/usr/bin/snap" | "/usr/bin/flatpak"))
+}
+
+fn standalone_executable(path: &Path, index: Option<&DpkgIndex>) -> bool {
+    let Ok(canon) = path.canonicalize() else {
+        return false;
+    };
+    if is_appimage_path(path)
+        || is_appimage_path(&canon)
+        || is_managed_wrapper(path)
+        || is_managed_wrapper(&canon)
+        || index
+            .is_some_and(|index| resolve_apt_owner(index, "", &path.to_string_lossy()).is_some())
+    {
+        return false;
+    }
+    let Ok(meta) = canon.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return false;
+    }
+    // Exported Flatpak launchers are scripts. Limit inspection to the script prefix.
+    let mut prefix = Vec::new();
+    if File::open(&canon)
+        .and_then(|file| file.take(4096).read_to_end(&mut prefix))
+        .is_ok()
+        && prefix.starts_with(b"#!")
+    {
+        let script = String::from_utf8_lossy(&prefix);
+        if script.contains("flatpak run")
+            || script.contains("flatpak \"run\"")
+            || script.contains("/snap/bin/")
+            || script.contains("snap run")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn local_entry(path: &Path, scope: InstallScope, cli: bool, confidence: &str) -> AppEntry {
+    let id = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut app = AppEntry::minimal(Source::Manual, &id, &path.to_string_lossy());
+    app.scope = scope;
+    app.version = "—".into();
+    app.is_cli = cli;
+    app.confidence = confidence.into();
+    app.user_data = discover_user_data(Source::Manual, &id);
+    if cli {
+        app.command = app.path.clone();
+        app.size_kib = path.metadata().ok().map(|meta| meta.len() / 1024);
+    }
+    app
+}
+
+fn discover_local_software(index: &DpkgIndex, apps: &mut Vec<AppEntry>) {
+    let known_paths: HashSet<_> = apps
+        .iter()
+        .filter_map(|app| Path::new(&app.path).canonicalize().ok())
+        .collect();
+    if let Ok(entries) = fs::read_dir("/opt") {
+        for entry in entries.take(4096).flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && !index
+                    .binary_owners
+                    .contains_key(path.to_string_lossy().as_ref())
+                && fs::read_dir(&path)
+                    .is_ok_and(|mut children| children.next().is_some_and(|e| e.is_ok()))
+            {
+                apps.push(local_entry(
+                    &path,
+                    InstallScope::System,
+                    false,
+                    "局部定点扫描：/opt 目录（非 APT 管理）",
+                ));
+            }
+        }
+    }
+    for (dir, scope) in local_bin_dirs() {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.take(4096).flatten() {
+                let path = entry.path();
+                if path.canonicalize().is_ok_and(|p| known_paths.contains(&p)) {
+                    continue;
+                }
+                if standalone_executable(&path, Some(index)) {
+                    apps.push(local_entry(
+                        &path,
+                        scope,
+                        true,
+                        "局部定点扫描：本地可执行文件",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn scan_desktop_and_apt(
+    opts: &ScanOptions,
+    apt: bool,
+    manual: bool,
+    appimage_targets: &mut Vec<PathBuf>,
+) -> Vec<AppEntry> {
+    let local_paths = if manual && opts.include_cli {
+        local_bin_dirs()
+            .into_iter()
+            .filter_map(|(dir, _)| fs::read_dir(dir).ok())
+            .flat_map(|entries| entries.take(4096).flatten())
+            .filter_map(|entry| entry.path().canonicalize().ok())
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let index = dpkg_index(&local_paths);
+    let dpkg_meta = if apt { dpkg_metadata() } else { HashMap::new() };
+    let qualified_ids: HashMap<_, _> = dpkg_meta
+        .iter()
+        .map(|(id, meta)| (format!("{}:{}", meta.package, meta.architecture), id))
+        .collect();
+    let mut apps = Vec::new();
+    let mut seen_apt_pkgs = HashSet::new();
+
+    for (dir, default_scope) in desktop_dirs() {
         for file in desktop_files(&dir) {
-            let Ok(content) = fs::read_to_string(&file) else { continue };
-            let Some(meta) = desktop_parse(&content) else { continue };
+            let Ok(content) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let Some(meta) = desktop_parse(&content) else {
+                continue;
+            };
 
             if detect_flatpak_from_exec(&meta).is_some() || detect_snap_from_exec(&meta).is_some() {
                 continue;
@@ -749,18 +942,13 @@ fn scan_desktop_and_apt(
 
             let launcher_str = file.to_string_lossy().to_string();
             if let Some(appimg_target) = detect_appimage_target(&meta) {
-                if appimg_target.is_file() {
-                    if let Ok(canon) = appimg_target.canonicalize() {
-                        appimage_launchers.insert(
-                            canon,
-                            PairedLauncher {
-                                launcher_path: launcher_str,
-                                meta,
-                            },
-                        );
-                        continue;
-                    }
-                } else if default_scope == InstallScope::User {
+                if manual {
+                    appimage_targets.push(appimg_target.clone());
+                }
+                if appimg_target.is_file() && appimg_target.canonicalize().is_ok() {
+                    continue;
+                }
+                if manual && default_scope == InstallScope::User {
                     apps.push(AppEntry {
                         id: file
                             .file_stem()
@@ -784,7 +972,9 @@ fn scan_desktop_and_apt(
                         categories: meta.categories,
                         size_kib: None,
                         size_note: String::new(),
-                        confidence: "失效的用户桌面快捷方式（目标 AppImage 已不存在，可安全清理快捷方式）".into(),
+                        confidence:
+                            "失效的用户桌面快捷方式（目标 AppImage 已不存在，可安全清理快捷方式）"
+                                .into(),
                         is_protected: false,
                         protection_reason: None,
                         is_cli: false,
@@ -792,30 +982,30 @@ fn scan_desktop_and_apt(
                         duplicate_sources: Vec::new(),
                         user_data: Vec::new(),
                     });
-                    continue;
                 }
+                continue;
             }
 
             let (exec_path, exec_missing) = executable_from_desktop(&meta.exec, &meta.try_exec);
             let owner_match = resolve_apt_owner(&index, &launcher_str, &exec_path);
 
             if let Some((pkg_name, reason)) = owner_match {
-                seen_apt_pkgs.insert(pkg_name.clone());
-                if let Some(base) = pkg_name.split(':').next() {
-                    seen_apt_pkgs.insert(base.to_string());
+                if !apt {
+                    continue;
                 }
-                let pkg_info = dpkg_meta.get(pkg_name);
-                let version = pkg_info
-                    .map(|m| m.version.clone())
-                    .unwrap_or_else(|| "—".into());
-                let size_kib = pkg_info.and_then(|m| m.size_kib);
-                let essential = pkg_info.is_some_and(|m| m.essential);
+                let pkg_name = qualified_ids.get(pkg_name).copied().unwrap_or(pkg_name);
+                let Some(pkg_info) = dpkg_meta.get(pkg_name) else {
+                    continue;
+                };
+                seen_apt_pkgs.insert(pkg_name.clone());
+                let version = pkg_info.version.clone();
+                let size_kib = pkg_info.size_kib;
                 let summary = if !meta.comment.is_empty() {
                     meta.comment.clone()
                 } else {
-                    pkg_info.map(|m| m.summary.clone()).unwrap_or_default()
+                    pkg_info.summary.clone()
                 };
-                let (is_protected, protection_reason) = protection_status(pkg_name, essential);
+                let (is_protected, protection_reason) = pkg_info.protection(pkg_name);
                 let user_data = discover_user_data(Source::Apt, pkg_name);
                 apps.push(AppEntry {
                     id: pkg_name.clone(),
@@ -844,7 +1034,7 @@ fn scan_desktop_and_apt(
                     duplicate_sources: Vec::new(),
                     user_data,
                 });
-            } else {
+            } else if manual {
                 let stem = file
                     .file_stem()
                     .unwrap_or_default()
@@ -887,48 +1077,20 @@ fn scan_desktop_and_apt(
         }
     }
 
-    if opts.include_cli {
-        let auto_pkgs = apt_auto_packages();
-        const SKIP_SECTIONS: &[&str] = &[
-            "libs",
-            "oldlibs",
-            "libdevel",
-            "doc",
-            "localization",
-            "translations",
-            "kernel",
-            "metapackages",
-            "fonts",
-            "introspection",
-        ];
+    if apt && opts.include_cli {
         for (pkg, meta) in &dpkg_meta {
-            if pkg.contains(':') && dpkg_meta.contains_key(pkg.split(':').next().unwrap_or("")) {
+            if seen_apt_pkgs.contains(pkg) {
                 continue;
             }
-            let base = pkg.split(':').next().unwrap_or(pkg);
-            if seen_apt_pkgs.contains(pkg) || seen_apt_pkgs.contains(base) {
-                continue;
-            }
-            if auto_pkgs.contains(pkg) || auto_pkgs.contains(base) {
-                continue;
-            }
+            let base = &meta.package;
             let sec_tail = meta.section.rsplit('/').next().unwrap_or(&meta.section);
-            if SKIP_SECTIONS.contains(&sec_tail)
-                || base.starts_with("lib")
-                || base.starts_with("gir1.2-")
-                || base.ends_with("-dev")
-                || base.ends_with("-common")
-                || base.ends_with("-data")
-            {
-                continue;
-            }
             let bin_candidate = format!("/usr/bin/{base}");
             let path = if Path::new(&bin_candidate).is_file() {
                 bin_candidate
             } else {
                 String::new()
             };
-            let (is_protected, protection_reason) = protection_status(pkg, meta.essential);
+            let (is_protected, protection_reason) = meta.protection(pkg);
             apps.push(AppEntry {
                 id: pkg.clone(),
                 name: base.to_string(),
@@ -944,7 +1106,7 @@ fn scan_desktop_and_apt(
                 categories: vec![sec_tail.to_string()],
                 size_kib: meta.size_kib,
                 size_note: "dpkg 报告的解包体积 (Installed-Size)".into(),
-                confidence: "专家模式：手动安装的 APT 软件包".into(),
+                confidence: "dpkg-query 已安装软件包".into(),
                 is_protected,
                 protection_reason,
                 is_cli: true,
@@ -955,6 +1117,9 @@ fn scan_desktop_and_apt(
         }
     }
 
+    if manual && opts.include_cli {
+        discover_local_software(&index, &mut apps);
+    }
     apps
 }
 
@@ -965,10 +1130,19 @@ struct SnapRecord {
     notes: String,
 }
 
+fn is_protected_snap(name: &str, notes: &str) -> bool {
+    notes
+        .split(',')
+        .any(|n| matches!(n.trim(), "base" | "snapd" | "gadget" | "kernel"))
+        || matches!(name, "bare" | "snapd" | "core")
+        || name
+            .strip_prefix("core")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn is_snap_runtime_or_base(name: &str, notes: &str) -> bool {
-    notes.split(',').any(|n| matches!(n.trim(), "base" | "snapd" | "gadget" | "kernel"))
-        || matches!(name, "bare" | "snapd" | "gtk-common-themes" | "snap-store-proxy")
-        || name.starts_with("core")
+    is_protected_snap(name, notes)
+        || matches!(name, "gtk-common-themes" | "snap-store-proxy")
         || name.starts_with("gnome-")
         || name.starts_with("kf5-")
         || name.starts_with("kf6-")
@@ -994,7 +1168,7 @@ fn normalize_snap_icon(raw_icon: &str, pkg: &str) -> String {
 }
 
 fn snap_apps(opts: &ScanOptions) -> Vec<AppEntry> {
-    let Ok(output) = Command::new("snap").arg("list").output() else {
+    let Ok(output) = Command::new("snap").env("LC_ALL", "C").arg("list").output() else {
         return vec![];
     };
     if !output.status.success() {
@@ -1003,7 +1177,7 @@ fn snap_apps(opts: &ScanOptions) -> Vec<AppEntry> {
     let mut records: HashMap<String, SnapRecord> = HashMap::new();
     for line in String::from_utf8_lossy(&output.stdout).lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 3 {
+        if cols.len() >= 3 && crate::operations::valid_id(cols[0], &Source::Snap) {
             let notes = cols.get(5).copied().unwrap_or("").to_string();
             records.insert(
                 cols[0].to_string(),
@@ -1019,15 +1193,24 @@ fn snap_apps(opts: &ScanOptions) -> Vec<AppEntry> {
     let mut matched_pkgs = HashSet::new();
     let mut items = Vec::new();
     for file in desktop_files(Path::new("/var/lib/snapd/desktop/applications")) {
-        let Ok(content) = fs::read_to_string(&file) else { continue };
-        let Some(meta) = desktop_parse(&content) else { continue };
+        let Ok(content) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let Some(meta) = desktop_parse(&content) else {
+            continue;
+        };
         let stem = file.file_stem().unwrap_or_default().to_string_lossy();
         let pkg = if !meta.snap_name.is_empty() {
             meta.snap_name.as_str()
         } else {
             stem.split('_').next().unwrap_or("")
         };
-        let Some(rec) = records.get(pkg) else { continue };
+        let Some(rec) = records.get(pkg) else {
+            continue;
+        };
+        if is_snap_runtime_or_base(pkg, &rec.notes) {
+            continue;
+        }
         matched_pkgs.insert(pkg.to_string());
         let size_kib = snap_squashfs_size_kib(pkg, &rec.rev);
         let user_data = discover_user_data(Source::Snap, pkg);
@@ -1051,12 +1234,8 @@ fn snap_apps(opts: &ScanOptions) -> Vec<AppEntry> {
                 String::new()
             },
             confidence: "snap list 与 snapd 桌面启动器匹配".into(),
-            is_protected: pkg == "snapd",
-            protection_reason: if pkg == "snapd" {
-                Some("Snap 核心守护组件".into())
-            } else {
-                None
-            },
+            is_protected: false,
+            protection_reason: None,
             is_cli: false,
             broken_launcher: false,
             duplicate_sources: Vec::new(),
@@ -1066,9 +1245,10 @@ fn snap_apps(opts: &ScanOptions) -> Vec<AppEntry> {
 
     if opts.include_cli {
         for (pkg, rec) in &records {
-            if matched_pkgs.contains(pkg) || is_snap_runtime_or_base(pkg, &rec.notes) {
+            if matched_pkgs.contains(pkg) {
                 continue;
             }
+            let protected = is_protected_snap(pkg, &rec.notes);
             let size_kib = snap_squashfs_size_kib(pkg, &rec.rev);
             let user_data = discover_user_data(Source::Snap, pkg);
             items.push(AppEntry {
@@ -1091,8 +1271,8 @@ fn snap_apps(opts: &ScanOptions) -> Vec<AppEntry> {
                     String::new()
                 },
                 confidence: "专家模式：snap list 已安装命令行组件".into(),
-                is_protected: false,
-                protection_reason: None,
+                is_protected: protected,
+                protection_reason: protected.then(|| "Snap 基础或核心系统组件".into()),
                 is_cli: true,
                 broken_launcher: false,
                 duplicate_sources: Vec::new(),
@@ -1111,9 +1291,16 @@ fn find_flatpak_exported_icon(id: &str, user_scope: bool) -> Option<String> {
             export_roots.push(h.join(".local/share/flatpak/exports/share/icons/hicolor"));
         }
     }
-    export_roots.push(PathBuf::from("/var/lib/flatpak/exports/share/icons/hicolor"));
+    export_roots.push(PathBuf::from(
+        "/var/lib/flatpak/exports/share/icons/hicolor",
+    ));
     for root in export_roots {
-        for size_dir in ["scalable/apps", "128x128/apps", "64x64/apps", "256x256/apps"] {
+        for size_dir in [
+            "scalable/apps",
+            "128x128/apps",
+            "64x64/apps",
+            "256x256/apps",
+        ] {
             for ext in ["svg", "png"] {
                 let candidate = root.join(size_dir).join(format!("{id}.{ext}"));
                 if candidate.is_file() {
@@ -1148,19 +1335,16 @@ fn find_flatpak_exported_desktop(id: &str, user_scope: bool) -> Option<(PathBuf,
     None
 }
 
-fn flatpak_apps() -> Vec<AppEntry> {
+fn flatpak_apps(runtime: bool, dependencies: &mut Vec<PathBuf>) -> Vec<AppEntry> {
+    let kind = if runtime { "--runtime" } else { "--app" };
     let output = Command::new("flatpak")
+        .env("LC_ALL", "C")
         .args([
             "list",
-            "--app",
-            "--columns=application,name,version,installation,size,origin",
+            kind,
+            "--columns=application,name,version,installation,size,origin,arch,branch",
         ])
-        .output()
-        .or_else(|_| {
-            Command::new("flatpak")
-                .args(["list", "--app", "--columns=application,name,version,installation"])
-                .output()
-        });
+        .output();
     let Ok(output) = output else {
         return vec![];
     };
@@ -1181,16 +1365,43 @@ fn flatpak_apps() -> Vec<AppEntry> {
             } else {
                 InstallScope::System
             };
-            let location = if user_scope {
-                home().map(|h| h.join(".local/share/flatpak/app").join(&id))
+            if !crate::operations::valid_id(&id, &Source::Flatpak) {
+                return None;
+            }
+            let sub = if runtime { "runtime" } else { "app" };
+            let mut location = if user_scope {
+                home().map(|h| h.join(".local/share/flatpak").join(sub).join(&id))
             } else {
-                Some(PathBuf::from("/var/lib/flatpak/app").join(&id))
+                Some(PathBuf::from("/var/lib/flatpak").join(sub).join(&id))
             };
-            let path = location.map(|p| p.display().to_string()).unwrap_or_default();
+            if let (Some(root), Some(arch), Some(branch)) =
+                (location.as_mut(), cols.get(6), cols.get(7))
+            {
+                let valid_component = |part: &str| {
+                    !part.is_empty() && part != "." && part != ".." && !part.contains('/')
+                };
+                let (arch, branch) = (arch.trim(), branch.trim());
+                if valid_component(arch) && valid_component(branch) {
+                    let arch_dir = root.join(arch);
+                    let deployment = arch_dir.join(branch);
+                    dependencies.push(arch_dir);
+                    dependencies.push(deployment.join("active"));
+                    if runtime {
+                        *root = deployment;
+                    }
+                }
+            }
+            let path = location
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
             let size_kib = cols.get(4).and_then(|s| parse_human_size_kib(s));
             let origin = cols.get(5).map(|s| s.trim()).unwrap_or("");
 
-            let exported = find_flatpak_exported_desktop(&id, user_scope);
+            let exported = if runtime {
+                None
+            } else {
+                find_flatpak_exported_desktop(&id, user_scope)
+            };
             let name = exported
                 .as_ref()
                 .map(|(_, m)| m.name.clone())
@@ -1220,11 +1431,15 @@ fn flatpak_apps() -> Vec<AppEntry> {
                 .unwrap_or_default();
             let icon = find_flatpak_exported_icon(&id, user_scope).unwrap_or_else(|| id.clone());
             let confidence = if origin.is_empty() {
-                format!("flatpak list --app ({})", scope.label())
+                format!("flatpak list {kind} ({})", scope.label())
             } else {
-                format!("flatpak list --app · 源 {origin} ({})", scope.label())
+                format!("flatpak list {kind} · 源 {origin} ({})", scope.label())
             };
-            let user_data = discover_user_data(Source::Flatpak, &id);
+            let user_data = if runtime {
+                Vec::new()
+            } else {
+                discover_user_data(Source::Flatpak, &id)
+            };
 
             Some(AppEntry {
                 name,
@@ -1250,9 +1465,10 @@ fn flatpak_apps() -> Vec<AppEntry> {
                     String::new()
                 },
                 confidence,
-                is_protected: false,
-                protection_reason: None,
-                is_cli: false,
+                is_protected: runtime,
+                protection_reason: runtime
+                    .then(|| "Flatpak 共享运行环境（可能被多个应用依赖）".into()),
+                is_cli: runtime,
                 broken_launcher: false,
                 duplicate_sources: Vec::new(),
                 user_data,
@@ -1261,10 +1477,7 @@ fn flatpak_apps() -> Vec<AppEntry> {
         .collect()
 }
 
-fn appimages(
-    opts: &ScanOptions,
-    paired_launchers: &mut HashMap<PathBuf, PairedLauncher>,
-) -> Vec<AppEntry> {
+fn appimage_roots(opts: &ScanOptions) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(h) = home() {
         for sub in ["Applications", "应用程序", ".local/bin", "bin"] {
@@ -1280,10 +1493,65 @@ fn appimages(
         roots.push(PathBuf::from(custom));
     }
 
+    roots
+}
+
+fn paired_appimage_launchers(targets: &mut Vec<PathBuf>) -> HashMap<PathBuf, PairedLauncher> {
+    let mut launchers = HashMap::new();
+    for (dir, _) in desktop_dirs() {
+        let mut files = desktop_files(&dir);
+        files.sort();
+        for file in files {
+            let Ok(content) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let Some(meta) = desktop_parse(&content) else {
+                continue;
+            };
+            if detect_flatpak_from_exec(&meta).is_some() || detect_snap_from_exec(&meta).is_some() {
+                continue;
+            }
+            let Some(target) = detect_appimage_target(&meta) else {
+                continue;
+            };
+            if target.is_file() {
+                if let Ok(canon) = target.canonicalize() {
+                    launchers.insert(
+                        canon,
+                        PairedLauncher {
+                            launcher_path: file.display().to_string(),
+                            meta,
+                        },
+                    );
+                }
+            }
+            targets.push(target);
+        }
+    }
+    launchers
+}
+
+fn appimages(opts: &ScanOptions, targets: &mut Vec<PathBuf>) -> Vec<AppEntry> {
+    let mut paired_launchers = paired_appimage_launchers(targets);
     let mut visited_files = HashSet::new();
     let mut apps = Vec::new();
-    for root in roots {
-        scan_appimage_dir(&root, 2, &mut visited_files, paired_launchers, &mut apps);
+    for root in appimage_roots(opts) {
+        for path in appimage_probe_paths(&root) {
+            if !is_appimage_path(&path) || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let canon = path.canonicalize().unwrap_or(path);
+            if visited_files.insert(canon.clone()) {
+                let paired = paired_launchers.remove(&canon);
+                apps.push(build_appimage_entry(&canon, paired));
+            }
+            if apps.len() >= 500 {
+                break;
+            }
+        }
+        if apps.len() >= 500 {
+            break;
+        }
     }
 
     // Also include AppImages referenced by user .desktop files even if stored outside default dirs.
@@ -1303,39 +1571,39 @@ fn build_appimage_entry(path: &Path, paired: Option<PairedLauncher>) -> AppEntry
         .to_string();
     let verified = is_verified_appimage(path);
     let size_kib = path.metadata().ok().map(|m| m.len() / 1024);
-    let (name, generic_name, summary, version, launcher, icon, categories) =
-        if let Some(p) = paired {
-            let ver = if !p.meta.appimage_version.is_empty() {
-                p.meta.appimage_version
-            } else {
-                extract_version_from_filename(&raw_stem).unwrap_or_else(|| "—".into())
-            };
-            let ic = if p.meta.icon.is_empty() {
-                "application-x-executable".into()
-            } else {
-                p.meta.icon
-            };
-            (
-                p.meta.name,
-                p.meta.generic_name,
-                p.meta.comment,
-                ver,
-                p.launcher_path,
-                ic,
-                p.meta.categories,
-            )
+    let (name, generic_name, summary, version, launcher, icon, categories) = if let Some(p) = paired
+    {
+        let ver = if !p.meta.appimage_version.is_empty() {
+            p.meta.appimage_version
         } else {
-            let ver = extract_version_from_filename(&raw_stem).unwrap_or_else(|| "—".into());
-            (
-                raw_stem.clone(),
-                "便携式 AppImage 应用".into(),
-                String::new(),
-                ver,
-                String::new(),
-                "application-x-executable".into(),
-                Vec::new(),
-            )
+            extract_version_from_filename(&raw_stem).unwrap_or_else(|| "—".into())
         };
+        let ic = if p.meta.icon.is_empty() {
+            "application-x-executable".into()
+        } else {
+            p.meta.icon
+        };
+        (
+            p.meta.name,
+            p.meta.generic_name,
+            p.meta.comment,
+            ver,
+            p.launcher_path,
+            ic,
+            p.meta.categories,
+        )
+    } else {
+        let ver = extract_version_from_filename(&raw_stem).unwrap_or_else(|| "—".into());
+        (
+            raw_stem.clone(),
+            "便携式 AppImage 应用".into(),
+            String::new(),
+            ver,
+            String::new(),
+            "application-x-executable".into(),
+            Vec::new(),
+        )
+    };
     let confidence = if verified {
         if launcher.is_empty() {
             "已校验 ELF/AppImage 文件头签名".into()
@@ -1371,40 +1639,41 @@ fn build_appimage_entry(path: &Path, paired: Option<PairedLauncher>) -> AppEntry
     }
 }
 
-fn scan_appimage_dir(
-    root: &Path,
-    depth: usize,
-    visited: &mut HashSet<PathBuf>,
-    paired_launchers: &mut HashMap<PathBuf, PairedLauncher>,
-    apps: &mut Vec<AppEntry>,
-) {
-    if depth == 0 || apps.len() >= 500 {
-        return;
-    }
+fn appimage_probe_paths(root: &Path) -> Vec<PathBuf> {
+    const MAX_ENTRIES: usize = 4096;
+    let mut paths = Vec::new();
     let Ok(entries) = fs::read_dir(root) else {
-        return;
+        return paths;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_symlink() {
-            continue;
-        }
-        if path.is_dir() {
-            scan_appimage_dir(&path, depth - 1, visited, paired_launchers, apps);
-        } else if path.is_file()
-            && path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_ascii_lowercase().ends_with(".appimage"))
-                .unwrap_or(false)
-        {
-            let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
-            if !visited.insert(canon.clone()) {
-                continue;
-            }
-            let paired = paired_launchers.remove(&canon);
-            apps.push(build_appimage_entry(&canon, paired));
+    let mut remaining = MAX_ENTRIES;
+    let mut dirs = Vec::new();
+    for entry in entries.take(MAX_ENTRIES) {
+        remaining -= 1;
+        let Ok(entry) = entry else { continue };
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            dirs.push(entry.path());
+        } else if is_appimage_path(&entry.path()) {
+            paths.push(entry.path());
         }
     }
+    dirs.sort_unstable();
+    for dir in dirs {
+        if remaining == 0 {
+            break;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.take(remaining) {
+                remaining -= 1;
+                let Ok(entry) = entry else { continue };
+                if is_appimage_path(&entry.path()) {
+                    paths.push(entry.path());
+                }
+            }
+        }
+        paths.push(dir);
+    }
+    paths.sort_unstable();
+    paths
 }
 
 fn canonical_app_key(app: &AppEntry) -> String {
@@ -1440,6 +1709,7 @@ fn annotate_multi_source_duplicates(apps: &mut [AppEntry]) {
         }
     }
     for app in apps.iter_mut() {
+        app.duplicate_sources.clear();
         let key = canonical_app_key(app);
         if let Some(sources) = by_key.get(&key) {
             if sources.len() > 1 {
@@ -1457,29 +1727,125 @@ pub fn scan_apps() -> Vec<AppEntry> {
 
 /// Configurable inventory scan: never elevates privileges, modifies packages, or deletes files.
 pub fn scan_apps_with_options(opts: &ScanOptions) -> Vec<AppEntry> {
-    let mut paired_launchers = HashMap::new();
-    let mut apps = scan_desktop_and_apt(opts, &mut paired_launchers);
-    apps.extend(snap_apps(opts));
-    apps.extend(flatpak_apps());
-    apps.extend(appimages(opts, &mut paired_launchers));
+    scan_incremental(opts).apps
+}
 
-    let mut seen = HashSet::new();
-    apps.retain(|app| {
-        seen.insert((
-            app.source.as_key(),
-            app.id.clone(),
-            app.launcher.clone(),
-            app.path.clone(),
-        ))
-    });
-    annotate_multi_source_duplicates(&mut apps);
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    apps
+pub fn export_apps_json(apps: &[AppEntry]) -> Result<String, String> {
+    serde_json::to_string_pretty(apps).map_err(|e| e.to_string())
+}
+
+pub fn export_apps_csv(apps: &[AppEntry]) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("名称,包ID,来源,范围,版本,体积KiB,路径\n");
+    let escape = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    for app in apps {
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{}",
+            escape(&app.name),
+            escape(&app.id),
+            escape(app.source.label()),
+            escape(app.scope.label()),
+            escape(&app.version),
+            app.size_kib
+                .map(|size| size.to_string())
+                .unwrap_or_default(),
+            escape(&app.path)
+        );
+    }
+    out
+}
+
+pub fn export_apps_tsv(apps: &[AppEntry]) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("名称\t包ID\t来源\t版本\t路径\n");
+    let escape = |s: &str| s.replace(['\t', '\r', '\n'], " ");
+    for app in apps {
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}",
+            escape(&app.name),
+            escape(&app.id),
+            app.source.label(),
+            escape(&app.version),
+            escape(&app.path)
+        );
+    }
+    out
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    pub(crate) struct Fixture(PathBuf);
+
+    impl Fixture {
+        pub(crate) fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path =
+                    std::env::temp_dir().join(format!("pakscope-test-{}-{id}", std::process::id()));
+                match fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => return Self(path.canonicalize().unwrap()),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create test fixture: {e}"),
+                }
+            }
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn exports_preserve_json_and_escape_delimited_fields() {
+        let mut app = AppEntry::minimal(Source::Manual, "literal-id", "/tmp/one\ttwo\nthree");
+        app.name = "A, \"B\"\r\nC".into();
+        app.size_kib = Some(42);
+        let apps = vec![app];
+        let json: Vec<AppEntry> = serde_json::from_str(&export_apps_json(&apps).unwrap()).unwrap();
+        assert_eq!(json[0].path, apps[0].path);
+        assert_eq!(json[0].name, apps[0].name);
+        let csv = export_apps_csv(&apps);
+        assert!(csv.contains("\"A, \"\"B\"\"\r\nC\",\"literal-id\""));
+        assert!(csv.contains(",42,\"/tmp/one\ttwo\nthree\""));
+        let tsv = export_apps_tsv(&apps);
+        let rows: Vec<_> = tsv.lines().collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[1].split('\t').collect::<Vec<_>>(),
+            [
+                "A, \"B\"  C",
+                "literal-id",
+                Source::Manual.label(),
+                "1.0",
+                "/tmp/one two three"
+            ]
+        );
+        assert_eq!(export_apps_json(&[]).unwrap(), "[]");
+    }
+
+    #[test]
+    fn scan_options_default_to_cache_and_follow_settings() {
+        assert!(ScanOptions::default().use_cache);
+        assert!(serde_json::from_str::<ScanOptions>("{}").unwrap().use_cache);
+        let settings = Settings {
+            incremental_cache: false,
+            ..Settings::default()
+        };
+        assert!(!ScanOptions::from_settings(&settings).use_cache);
+    }
 
     #[test]
     fn desktop_language_and_flags() {
@@ -1490,21 +1856,28 @@ mod tests {
         assert_eq!(item.name, "示例");
         assert_eq!(item.comment, "测试工具");
         assert_eq!(item.categories, vec!["Utility", "System"]);
-        assert!(desktop_parse("[Desktop Entry]\nType=Application\nName=Hidden\nNoDisplay=true\n").is_none());
+        assert!(
+            desktop_parse("[Desktop Entry]\nType=Application\nName=Hidden\nNoDisplay=true\n")
+                .is_none()
+        );
         assert!(desktop_parse("[Desktop Entry]\nType=Link\nName=Site\n").is_none());
     }
 
     #[test]
     fn exec_tokenizer_handles_env_and_quotes() {
         assert_eq!(
-            extract_command_token("env BAMF_DESKTOP_FILE_HINT=/foo.desktop /snap/bin/firefox %u").as_deref(),
+            extract_command_token("env BAMF_DESKTOP_FILE_HINT=/foo.desktop /snap/bin/firefox %u")
+                .as_deref(),
             Some("/snap/bin/firefox")
         );
         assert_eq!(
             extract_command_token("\"/opt/My App/launcher\" --flag %F").as_deref(),
             Some("/opt/My App/launcher")
         );
-        assert_eq!(executable_from_desktop("/does/not/exist %f", ""), (String::new(), true));
+        assert_eq!(
+            executable_from_desktop("/does/not/exist %f", ""),
+            (String::new(), true)
+        );
         assert_eq!(executable_from_desktop("", ""), (String::new(), false));
     }
 
@@ -1514,7 +1887,10 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=GIMP\nExec=/usr/bin/flatpak run --branch=stable org.gimp.GIMP @@u %U @@\n",
         )
         .unwrap();
-        assert_eq!(detect_flatpak_from_exec(&fp).as_deref(), Some("org.gimp.GIMP"));
+        assert_eq!(
+            detect_flatpak_from_exec(&fp).as_deref(),
+            Some("org.gimp.GIMP")
+        );
 
         let sn = desktop_parse(
             "[Desktop Entry]\nType=Application\nName=Firefox\nExec=env BAMF=1 /snap/bin/firefox %u\n",
