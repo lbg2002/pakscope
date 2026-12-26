@@ -366,6 +366,9 @@ pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
     if status == 200 {
         let gh: GhRelease =
             serde_json::from_str(&body).map_err(|e| format!("解析 Release 数据失败：{e}"))?;
+        if gh.draft || gh.prerelease {
+            return Err("未找到正式版本".into());
+        }
         let info = convert_release(gh, &arch);
         return Ok(classify_release(CURRENT_VERSION, info));
     }
@@ -375,7 +378,7 @@ pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
         if list_status == 200 {
             let list: Vec<GhRelease> = serde_json::from_str(&list_body)
                 .map_err(|e| format!("解析 Release 列表失败：{e}"))?;
-            if let Some(first) = list.into_iter().find(|r| !r.draft) {
+            if let Some(first) = list.into_iter().find(|r| !r.draft && !r.prerelease) {
                 let info = convert_release(first, &arch);
                 return Ok(classify_release(CURRENT_VERSION, info));
             }
@@ -625,6 +628,9 @@ pub fn download_and_verify_update<F: FnMut(&str)>(
     release: &ReleaseInfo,
     mut on_progress: F,
 ) -> Result<DownloadedUpdate, String> {
+    if release.prerelease {
+        return Err("该版本不是正式版，无法安全安装".into());
+    }
     let deb_asset = release
         .deb_asset
         .as_ref()
@@ -662,13 +668,7 @@ pub fn download_and_verify_update<F: FnMut(&str)>(
         }
         (true, format!("SHA-256 摘要校验通过（{}…）", &actual_sha[..16]))
     } else {
-        (
-            false,
-            format!(
-                "已通过 DEB 结构与包名校验（SHA-256: {}…，该 Release 未附带 SHA256SUMS）",
-                &actual_sha[..16]
-            ),
-        )
+        return Err("此版本缺少 SHA256SUMS 校验文件".into());
     };
 
     verify_deb_identity(&deb_path)?;
@@ -702,7 +702,6 @@ pub fn install_downloaded_update(downloaded: &DownloadedUpdate) -> Result<String
             "/usr/bin/apt-get",
             "install",
             "-y",
-            "--allow-downgrades",
             "--",
         ])
         .arg(&downloaded.deb_path)
